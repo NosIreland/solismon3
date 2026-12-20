@@ -1,4 +1,4 @@
-# ver. 0.0.29
+# ver. 0.0.29 (patched: fresh-connection retries, connect retry, always disconnect)
 import config.config as config
 import config.registers as registers
 import logging
@@ -56,18 +56,51 @@ def add_modified_metrics(custom_metrics_dict):
     logging.info('Added modified metrics')
 
 
-def scrape_solis(debug):
+def connect_modbus(debug, attempts=5, delay=10):
+    """Open a connection to the inverter's Wi-Fi stick, retrying on failure."""
+    for n in range(1, attempts + 1):
+        try:
+            logging.info('Connecting to Solis Modbus')
+            return PySolarmanV5(
+                config.INVERTER_IP, config.INVERTER_SERIAL, port=config.INVERTER_PORT,
+                mb_slave_id=1, socket_timeout=15, verbose=debug)
+        except Exception as e:
+            logging.warning(f'Connect attempt {n}/{attempts} failed: {repr(e)}')
+            if n < attempts:
+                sleep(delay)
+    logging.error('Could not connect to inverter after all attempts. Exiting')
+    exit(1)
+
+
+def scrape_solis(debug, attempts=3, delay=15):
+    """Scrape the inverter. If a scrape fails (e.g. the stick dropped the
+    connection mid-read), retry the whole scrape on a FRESH connection, since
+    a dead connection cannot be recovered by retrying reads on the same object.
+    The connection is always closed afterwards."""
+    for n in range(1, attempts + 1):
+        modbus = connect_modbus(debug)
+        try:
+            _scrape_solis(modbus)
+            return
+        except Exception as e:
+            logging.warning(f'Scrape attempt {n}/{attempts} failed: {repr(e)}')
+        finally:
+            # pysolarmanv5 v3+ keeps the socket open until disconnect() is called
+            try:
+                modbus.disconnect()
+            except Exception:
+                pass
+        if n < attempts:
+            sleep(delay)
+    logging.error('Scrape failed after all attempts. Exiting')
+    exit(1)
+
+
+def _scrape_solis(modbus):
     custom_metrics_dict = {}
     global metrics_dict
     metrics_dict = {}
     regs_ignored = 0
-    try:
-        logging.info('Connecting to Solis Modbus')
-        modbus = PySolarmanV5(
-            config.INVERTER_IP, config.INVERTER_SERIAL, port=config.INVERTER_PORT, mb_slave_id=1, verbose=debug)
-    except Exception as e:
-        logging.error(f'{repr(e)}. Exiting')
-        exit(1)
 
     logging.info('Scraping...')
 
@@ -76,25 +109,14 @@ def scrape_solis(debug):
         reg_len = len(r[1])
         reg_des = r[1]
 
-        # Sometimes the query fails this will retry 3 times before exiting
-        c = 0
-        while True:
-            try:
-                logging.debug(f'Scrapping registers {reg} length {reg_len}')
-                # read registers at address , store result in regs list
-                regs = modbus.read_input_registers(register_addr=reg, quantity=reg_len)
-                logging.debug(regs)
-            except Exception as e:
-                if c == 3:
-                    logging.error(f'Cannot read registers {reg} length{reg_len}. Tried {c} times. Exiting {repr(e)}')
-                    exit(1)
-                else:
-                    c += 1
-                    logging.error(f'Cannot read registers {reg} length {reg_len} {repr(e)}')
-                    logging.error(f'Retry {c} in 3s')
-                    sleep(3)  # hold before retry
-                    continue
-            break
+        # A failed read raises; scrape_solis() retries on a fresh connection
+        try:
+            logging.debug(f'Scrapping registers {reg} length {reg_len}')
+            # read registers at address , store result in regs list
+            regs = modbus.read_input_registers(register_addr=reg, quantity=reg_len)
+            logging.debug(regs)
+        except Exception as e:
+            raise RuntimeError(f'Cannot read registers {reg} length {reg_len}: {repr(e)}') from e
 
         # Convert time to epoch
         if reg == 33022:
@@ -178,7 +200,7 @@ def publish_mqtt():
             print(f"Message received [{msg.topic}]: {msg.payload}")
 
 
-        mqttc = mqtt.Client()
+        mqttc = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
         if config.MQTT_USER != '':
             mqttc.username_pw_set(config.MQTT_USER, config.MQTT_PASS)
         mqttc.connect(config.MQTT_SERVER, config.MQTT_PORT, config.MQTT_KEEPALIVE)
